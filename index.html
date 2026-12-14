@@ -1,6 +1,46 @@
 <!DOCTYPE html><html lang="en"><head>
+<meta charset="utf-8">
+<script>
+/* An embed can disable the Gamepad API with Permissions-Policy (gamepad=()).
+   Chromium then makes navigator.getGamepads() throw a SecurityError instead of
+   returning an empty list, and the WASM loader calls it unconditionally while
+   booting, which aborted startup. Keep the native function for every allowed
+   call, degrade a denied policy to "no controllers", and let unrelated errors
+   surface unchanged. Installed here, before the loader runs. */
+(function () {
+  'use strict';
+  var nativeGetGamepads = navigator.getGamepads;
+  if (typeof nativeGetGamepads !== 'function') return;
+  function gdSafeGetGamepads() {
+    try {
+      return nativeGetGamepads.apply(this, arguments);
+    } catch (error) {
+      if (error && (error.name === 'SecurityError' || error.name === 'NotAllowedError'))
+        return [];
+      throw error;
+    }
+  }
+  function install(target) {
+    try {
+      Object.defineProperty(target, 'getGamepads', {
+        configurable: true,
+        enumerable: false,
+        writable: true,
+        value: gdSafeGetGamepads
+      });
+      return target.getGamepads === gdSafeGetGamepads;
+    } catch (error) {
+      return false;
+    }
+  }
+  if (!install(navigator)) {
+    var prototype = Object.getPrototypeOf(navigator);
+    if (prototype && prototype !== Object.prototype) install(prototype);
+  }
+})();
+</script>
 
-<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover"><meta name="mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"><link rel="preconnect" href="https://cdn.jsdelivr.net"><link rel="preconnect" href="https://raw.githubusercontent.com"><script async src="https://www.googletagmanager.com/gtag/js?id=G-8K9SYB8360"></script><script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-8K9SYB8360');</script><base href="https://cdn.jsdelivr.net/gh/Ale7208/geometry-dash-wasm/">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover"><meta name="mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"><link rel="preconnect" href="https://cdn.jsdelivr.net"><link rel="preconnect" href="https://raw.githubusercontent.com"><script async src="https://www.googletagmanager.com/gtag/js?id=G-8K9SYB8360"></script><script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-8K9SYB8360');</script><base href="https://cdn.jsdelivr.net/gh/Ale7208/geometry-dash-wasm/">
 <script>
 (function () {
   window.gdInLevel = false;
@@ -506,7 +546,148 @@ button,input,textarea{touch-action:manipulation;}
       return get.call(this, type, attrs);
     };
   } catch (e) {}
-})();</script></head><body><div id="gdLoad"><div class="gd-wrap"><div class="gd-bar"><div class="gd-tray"></div></div><div class="gd-phase-title" id="gdLoadPhase">Loading the manifest</div><div class="gd-elapsed" id="gdLoadElapsed">0.0 s</div><div class="gd-phases" id="gdLoadPhases"></div><div class="gd-sep"></div><div class="gd-log" id="gdLoadLog"></div></div><span id="gdLoadPct"></span></div>
+})();</script></head><body><script id="gd-audio-mute">
+(function () {
+  'use strict';
+  /* Mute only what the game sends to the AudioContext destination. A private
+     gain node is inserted in front of the destination, so the game's own mixer
+     and saved volume are untouched and the AudioContext is never suspended. */
+  var muted = false;
+  var routes = [];
+  var AudioNodeProto = window.AudioNode && window.AudioNode.prototype;
+  var nativeConnect = AudioNodeProto && AudioNodeProto.connect;
+
+  function routeGain(context) {
+    for (var i = 0; i < routes.length; i++)
+      if (routes[i].context === context) return routes[i].gain;
+    var node;
+    try { node = context.createGain(); } catch (error) { return null; }
+    node.gain.value = muted ? 0 : 1;
+    routes.push({ context: context, gain: node });
+    return node;
+  }
+
+  if (nativeConnect) {
+    AudioNodeProto.connect = function (destination) {
+      var route = null;
+      try {
+        if (destination && destination.context &&
+            destination === destination.context.destination) {
+          route = routeGain(destination.context);
+        }
+      } catch (error) {
+        route = null;
+      }
+      if (route && this !== route) {
+        if (!route.__gdToDestination) {
+          route.__gdToDestination = true;
+          nativeConnect.call(route, destination);
+        }
+        var extra = Array.prototype.slice.call(arguments, 1);
+        return nativeConnect.apply(this, [route].concat(extra));
+      }
+      return nativeConnect.apply(this, arguments);
+    };
+  }
+
+  var speaker = '<path d="M2.5 6h2.6L8.6 3v10L5.1 10H2.5z" fill="currentColor"/>';
+  var onIcon = '<svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">' + speaker +
+    '<path d="M10.6 5.4c1.2 1.1 1.2 4.1 0 5.2" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>';
+  var offIcon = '<svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">' + speaker +
+    '<path d="M10.8 6.2l3.2 3.6M14 6.2l-3.2 3.6" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>';
+
+  function syncButtons() {
+    var buttons = document.querySelectorAll('[data-gd-mute-toggle]');
+    for (var i = 0; i < buttons.length; i++) {
+      var button = buttons[i];
+      button.setAttribute('aria-pressed', muted ? 'true' : 'false');
+      button.setAttribute('aria-label', 'Mute game audio');
+      button.title = muted ? 'Unmute game audio (M)' : 'Mute game audio (M)';
+      if (button.id === 'gdMuteBtn') {
+        var label = button.querySelector('.gd-mute-label');
+        var icon = button.querySelector('.gd-mute-icon');
+        if (label) label.textContent = muted ? 'Muted' : 'Sound on';
+        if (icon) icon.innerHTML = muted ? offIcon : onIcon;
+      } else {
+        button.textContent = muted ? 'Unmute game audio' : 'Mute game audio';
+      }
+    }
+  }
+
+  function setMuted(next) {
+    muted = !!next;
+    for (var i = 0; i < routes.length; i++) {
+      try { routes[i].gain.gain.value = muted ? 0 : 1; } catch (error) {}
+    }
+    syncButtons();
+    try { window.dispatchEvent(new Event('gd-mutechange')); } catch (error) {}
+  }
+
+  window.__gdSetMuted = setMuted;
+  window.__gdIsMuted = function () { return muted; };
+  window.__gdRefreshMuteButtons = syncButtons;
+  window.__gdMuteReadout = function () {
+    return routes.map(function (entry) {
+      return { gain: entry.gain.gain.value, contextState: entry.context.state };
+    });
+  };
+
+  var style = document.createElement('style');
+  style.textContent = '#gdMuteBtn{position:fixed;top:calc(10px + var(--gd-t,0px));' +
+    'right:calc(10px + var(--gd-r,0px));z-index:60;display:flex;align-items:center;' +
+    'justify-content:center;gap:6px;height:34px;padding:0 10px;box-sizing:border-box;' +
+    'border:1px solid #555;border-radius:6px;background:rgba(10,10,10,.72);color:#eee;' +
+    'font:12px/1 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;cursor:pointer;' +
+    'touch-action:manipulation;-webkit-tap-highlight-color:transparent;' +
+    'transition:background .15s,color .15s,border-color .15s}' +
+    '#gdMuteBtn:hover{background:rgba(26,26,30,.92);color:#fff}' +
+    '#gdMuteBtn:focus-visible{outline:2px solid #8ab4ff;outline-offset:2px}' +
+    '#gdMuteBtn[aria-pressed="true"]{background:#292930;border-color:#777;color:#fff}' +
+    '#gdMuteBtn .gd-mute-icon{display:flex}#gdMuteBtn svg{display:block}' +
+    '@media (pointer:coarse){#gdMuteBtn .gd-mute-label{display:none}' +
+    '#gdMuteBtn{width:34px;padding:0}}';
+  document.head.appendChild(style);
+
+  var button = document.createElement('button');
+  button.id = 'gdMuteBtn';
+  button.type = 'button';
+  button.setAttribute('data-gd-mute-toggle', '');
+  button.setAttribute('aria-keyshortcuts', 'M');
+  button.setAttribute('aria-pressed', 'false');
+  button.innerHTML = '<span class="gd-mute-icon">' + onIcon + '</span>' +
+    '<span class="gd-mute-label">Sound on</span>';
+  document.body.appendChild(button);
+
+  document.addEventListener('click', function (event) {
+    var target = event.target;
+    var toggle = target && target.closest && target.closest('[data-gd-mute-toggle]');
+    if (!toggle) return;
+    event.preventDefault();
+    setMuted(!muted);
+  });
+
+  /* The page sends Tab to the tools menu, so offer a direct shortcut as well.
+     Menus draw their text fields on the canvas, where a plain letter is a
+     character, so only claim M while a level runs (no text entry) or when this
+     toggle itself has focus. A modifier or a real input keeps its meaning. */
+  window.addEventListener('keydown', function (event) {
+    if (event.code !== 'KeyM' || event.repeat || event.ctrlKey || event.metaKey || event.altKey)
+      return;
+    if (window.__gdMenuOpen) return;
+    var target = event.target;
+    var tag = target && target.tagName;
+    if (target && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(tag || '')))
+      return;
+    if (!window.gdInLevel && document.activeElement !== button) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    setMuted(!muted);
+  }, true);
+
+  syncButtons();
+  window.addEventListener('DOMContentLoaded', function () { setTimeout(syncButtons, 0); });
+})();
+</script><div id="gdLoad"><div class="gd-wrap"><div class="gd-bar"><div class="gd-tray"></div></div><div class="gd-phase-title" id="gdLoadPhase">Loading the manifest</div><div class="gd-elapsed" id="gdLoadElapsed">0.0 s</div><div class="gd-phases" id="gdLoadPhases"></div><div class="gd-sep"></div><div class="gd-log" id="gdLoadLog"></div></div><span id="gdLoadPct"></span></div>
 <script>
 (function(){
 var gdLoad=document.getElementById('gdLoad');
@@ -1347,6 +1528,7 @@ ensureTimer();
       '<button type="button" data-action="reset">Reset progress</button>' +
       '<button type="button" data-action="cache">Clear cache</button>' +
       '<button type="button" data-action="clear-songs">Clear songs</button>' +
+      '<button type="button" data-gd-mute-toggle aria-pressed="false">Mute game audio</button>' +
       '<button type="button" data-action="report-bug">Report bug</button>' +
       '<button type="button" data-action="antialiasing" aria-pressed="' +
         (antialiasingEnabled ? 'true' : 'false') + '">Antialiasing: ' +
@@ -1368,6 +1550,7 @@ ensureTimer();
     title.textContent = 'Tools Menu';
     menu.insertBefore(title, menu.firstChild);
     document.body.insertBefore(menu, document.body.firstChild);
+    if (window.__gdRefreshMuteButtons) window.__gdRefreshMuteButtons();
     menu.addEventListener('click', function (event) {
       var button = event.target.closest('button[data-action]');
       if (!button || busy) return;
@@ -3622,7 +3805,7 @@ var tips=[
 {text:"The game saves your progress automatically, so you don't have to."},
 {text:'Your progress is saved in this browser. Export a backup from the Tab menu.'},
 {text:'Clearing your browser data also deletes your progress.'},
-{text:'Click once to go fullscreen. Hold Esc to exit.'},
+{text:'Use the Fullscreen button for a bigger view. Hold Esc to exit.'},
 {text:'Progress is saved per website address, so always play from the same one.'},
 {text:'Use Import in the Tab menu to move your progress to another browser or device.'},
 {text:'The first load is the slowest. After that, the game files are cached.'},
@@ -3887,7 +4070,6 @@ if(menu&&menu.contains(e.target))return;
 document.removeEventListener('pointerdown',firstPointerDown,true);
 var audio=window.Module&&window.Module.gdAudioContext;
 if(audio&&audio.state==='suspended')audio.resume();
-if(!document.fullscreenElement){var button=document.getElementById('fsBtn');if(button)button.click();}
 }
 document.addEventListener('pointerdown',firstPointerDown,true);
 })();</script>
@@ -3920,7 +4102,7 @@ document.addEventListener('pointerdown',firstPointerDown,true);
   });
 })();</script>
 <style id="gd-mobile-keyboard">
-#gdKeyBtn{position:fixed;right:calc(10px + var(--gd-r));top:calc(10px + var(--gd-t));z-index:30;width:42px;height:42px;border-radius:50%;border:1px solid #555;background:rgba(10,10,10,.55);color:#eee;font:16px/1 monospace;display:none;padding:0;touch-action:manipulation;}
+#gdKeyBtn{position:fixed;right:calc(54px + var(--gd-r));top:calc(10px + var(--gd-t));z-index:30;width:42px;height:42px;border-radius:50%;border:1px solid #555;background:rgba(10,10,10,.55);color:#eee;font:16px/1 monospace;display:none;padding:0;touch-action:manipulation;}
 @media (pointer:coarse){#gdKeyBtn.on{display:block;}}
 #gdKeyField{position:fixed;left:0;top:0;width:2px;height:2px;opacity:.01;border:0;padding:0;margin:0;background:transparent;color:transparent;caret-color:transparent;outline:none;z-index:-1;}
 </style>
@@ -4092,7 +4274,7 @@ document.addEventListener('pointerdown',firstPointerDown,true);
   document.addEventListener('pointerdown', function () { if (isFullscreen()) sync(); }, true);
 })();</script>
 <style id="gd-mobile-pause">
-#gdPauseBtn{position:fixed;right:calc(10px + var(--gd-r));top:calc(10px + var(--gd-t));z-index:30;width:42px;height:42px;border-radius:50%;border:1px solid #555;background:rgba(10,10,10,.55);color:#eee;font:13px/1 monospace;display:none;padding:0;touch-action:manipulation;}
+#gdPauseBtn{position:fixed;right:calc(54px + var(--gd-r));top:calc(10px + var(--gd-t));z-index:30;width:42px;height:42px;border-radius:50%;border:1px solid #555;background:rgba(10,10,10,.55);color:#eee;font:13px/1 monospace;display:none;padding:0;touch-action:manipulation;}
 @media (pointer:coarse){#gdPauseBtn.on{display:block;}}
 </style>
 <script>(function () {
